@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exterro Distributed Rate Limiter</title>
+<style>
+  :root { color-scheme:dark; --ink:#f5f1ec; --muted:#b3aaa1; --line:#383330; --bg:#0b0b0b; --card:#171615; --field:#0f0e0e; --ok:#4ade80; --no:#ff6f61; --accent:#ff7a1a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui,sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width:1000px; margin:0 auto; padding:28px 16px 48px; }
+  h1 { font-size:28px; margin:0 0 4px; color:var(--accent); }
+  h2 { font-size:17px; margin:0 0 14px; }
+  p { margin:0 0 18px; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:300px minmax(0,1fr); gap:18px; align-items:start; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:18px; margin-bottom:18px; }
+  label { display:block; font-size:14px; margin-bottom:12px; }
+  input,select { display:block; width:100%; margin-top:4px; padding:8px; font:inherit; color:inherit; background:var(--field); border:1px solid #77706a; border-radius:6px; }
+  button { padding:9px 14px; font:inherit; font-weight:600; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#140a02; cursor:pointer; }
+  button.plain { background:transparent; color:var(--accent); }
+  button:disabled { opacity:.55; cursor:default; }
+  :focus-visible { outline:3px solid #ffc08f; outline-offset:1px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:14px; }
+  .stats b { display:block; font-size:30px; line-height:1.2; font-variant-numeric:tabular-nums; }
+  .stats span { font-size:14px; color:var(--muted); }
+  .ok { color:var(--ok); } .no { color:var(--no); }
+  .scroll { overflow:auto; max-height:380px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }
+  th,td { text-align:left; padding:7px 10px 7px 0; border-bottom:1px solid var(--line); white-space:nowrap; }
+  pre { margin:0; font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #note { font-size:14px; margin:10px 0 0; min-height:21px; }
+  @media (max-width:760px) { .grid { grid-template-columns:minmax(0,1fr); } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Exterro Distributed Rate Limiter</h1>
+  <p id="mode">Connecting...</p>
+  <div class="grid">
+    <div>
+      <section>
+        <h2>Limit settings</h2>
+        <form id="settings">
+          <label>Algorithm
+            <select id="algorithm">
+              <option value="token-bucket">Token bucket</option>
+              <option value="fixed-window">Fixed window</option>
+            </select>
+          </label>
+          <label>Requests allowed<input id="limit" type="number" min="1" max="1000" required></label>
+          <label>Window (seconds)<input id="window" type="number" min="1" max="3600" required></label>
+          <button>Save and reset</button>
+        </form>
+        <p id="note" role="status"></p>
+      </section>
+      <section>
+        <h2>Send requests</h2>
+        <label>API key
+          <select id="key">
+            <option value="demo-key-1">demo-key-1</option>
+            <option value="demo-key-2">demo-key-2</option>
+            <option value="wrong-key">wrong-key (expect 401)</option>
+          </select>
+        </label>
+        <label>Burst size<input id="burst" type="number" min="1" max="200" value="20"></label>
+        <div class="row">
+          <button id="sendOne" type="button">Send 1</button>
+          <button id="sendBurst" type="button" class="plain">Send burst</button>
+        </div>
+      </section>
+    </div>
+    <div>
+      <section>
+        <h2>Results</h2>
+        <div class="stats">
+          <div><b id="allowed" class="ok">0</b><span>Allowed</span></div>
+          <div><b id="blocked" class="no">0</b><span>Blocked (429)</span></div>
+          <div><b id="remaining">-</b><span>Remaining</span></div>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>#</th><th>Status</th><th>Server</th><th>Remaining</th><th>Retry after</th><th>Time</th></tr></thead>
+            <tbody id="log"></tbody>
+          </table>
+        </div>
+      </section>
+      <section>
+        <h2>Last response</h2>
+        <pre id="last">Send a request to see the response.</pre>
+      </section>
+    </div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let count = 0, allowed = 0, blocked = 0;
+
+function clearResults() {
+  count = allowed = blocked = 0;
+  $('allowed').textContent = $('blocked').textContent = '0';
+  $('remaining').textContent = '-';
+  $('log').replaceChildren();
+}
+
+function showConfig(c) {
+  $('algorithm').value = c.algorithm;
+  $('limit').value = c.limit;
+  $('window').value = c.windowMs / 1000;
+  $('mode').textContent = c.store === 'redis'
+    ? 'Redis mode: both servers share one count.'
+    : 'Memory mode: each server counts alone, so the real limit is doubled.';
+}
+
+async function sendOne() {
+  const started = performance.now();
+  let res, body;
+  try {
+    res = await fetch('/api/test', { headers: { 'x-api-key': $('key').value }, cache: 'no-store' });
+    body = await res.json();
+  } catch {
+    $('last').textContent = 'Could not reach the gateway. Is npm start still running?';
+    return;
+  }
+  const ms = Math.round(performance.now() - started);
+  const h = (name) => res.headers.get(name) || '-';
+
+  if (res.ok) allowed++;
+  if (res.status === 429) blocked++;
+  $('allowed').textContent = allowed;
+  $('blocked').textContent = blocked;
+  $('remaining').textContent = h('x-ratelimit-remaining');
+
+  const row = $('log').insertRow(0);
+  const retry = h('retry-after');
+  const cells = [++count, res.status, h('x-served-by'), h('x-ratelimit-remaining'), retry === '-' ? '-' : retry + ' s', ms + ' ms'];
+  cells.forEach((text) => { row.insertCell().textContent = text; });
+  row.cells[1].className = res.ok ? 'ok' : 'no';
+  while ($('log').rows.length > 200) $('log').deleteRow(-1);
+
+  $('last').textContent = 'HTTP ' + res.status + '\n' + JSON.stringify(body, null, 2);
+}
+
+$('sendOne').onclick = sendOne;
+$('sendBurst').onclick = async () => {
+  const n = Math.min(200, Math.max(1, Number($('burst').value) || 1));
+  $('sendBurst').disabled = true;
+  await Promise.all(Array.from({ length: n }, sendOne));
+  $('sendBurst').disabled = false;
+};
+
+$('settings').onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    const res = await fetch('/config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        algorithm: $('algorithm').value,
+        limit: Number($('limit').value),
+        windowMs: Number($('window').value) * 1000,
+      }),
+    });
+    const body = await res.json();
+    if (!res.ok) { $('note').textContent = body.error; return; }
+    showConfig(body);
+    clearResults();
+    $('note').textContent = 'Saved. Counts are reset.';
+  } catch {
+    $('note').textContent = 'Could not save. Is npm start still running?';
+  }
+};
+
+async function loadConfig(tries = 5) {
+  try {
+    const res = await fetch('/config');
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error);
+    showConfig(body);
+  } catch (err) {
+    if (tries > 1) return setTimeout(() => loadConfig(tries - 1), 700);
+    $('mode').textContent = 'Could not load settings: ' + err.message;
+  }
+}
+loadConfig();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "rate-limiter-playground",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Distributed rate limiter with an API playground",
+  "scripts": {
+    "start": "node start.js",
+    "start:redis": "node start.js --redis",
+    "test": "node test.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "redis": "^4.7.0"
+  }
+}
